@@ -630,8 +630,6 @@ export function renderAuditContent(
     }
     return t('Batch deleted redemption codes (count not recorded)')
   }
-  const template = AUDIT_TEMPLATES[op.action]
-  if (!template) return null
   const quotaOperation = buildQuotaAuditOperation(
     op.action,
     op.params ?? {},
@@ -641,6 +639,8 @@ export function renderAuditContent(
   if (quotaOperation) {
     return `${quotaOperation.summary} · ${quotaOperation.description}`
   }
+  const template = AUDIT_TEMPLATES[op.action]
+  if (!template) return null
   const params = { ...op.params }
   return t(template, params)
 }

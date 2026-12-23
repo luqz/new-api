@@ -665,3 +665,9 @@ func TestApplyWebSocketSubprotocolAuthorizationReadsRepeatedHeaders(t *testing.T
 	assert.True(t, applyWebSocketSubprotocolAuthorization(header))
 	assert.Equal(t, "Bearer sk-later-field", header.Get("Authorization"))
 }
+
+func TestTokenQuotaAdjustRouteRequiresAPIKeyWrite(t *testing.T) {
+	rule, ok := AccessTokenRouteRule("POST /api/token/:id/quota/adjust")
+	require.True(t, ok)
+	assert.Equal(t, accessTokenScopeRule("api_key:write"), rule)
+}

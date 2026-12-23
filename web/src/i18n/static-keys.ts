@@ -809,6 +809,12 @@ export const STATIC_I18N_KEYS = [
   'Override quota for user “{{name}}”',
   'Adjust user quota',
   'Adjust quota for user “{{name}}”',
+  'Adjust API token quota',
+  'Adjust quota for API token “{{name}}”',
+  'A valid Idempotency-Key header is required',
+  'This idempotency key was already used for a different adjustment',
+  'Quota adjustment could not be confirmed. Retry with the same Idempotency-Key',
+  'Token quota is temporarily unavailable',
   // Account binding and password-operation messages.
   'Account bindings have changed. Start this operation again.',
   'Add another login method before unlinking this account.',

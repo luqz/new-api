@@ -30,11 +30,14 @@ import type { ReactElement } from 'react'
 import { I18nextProvider } from 'react-i18next'
 import { afterEach, expect, it, vi } from 'vitest'
 
+import en from '@/i18n/locales/en.json'
 import zh from '@/i18n/locales/zh.json'
 import type { PermissionResourceDef } from '@/lib/admin-permissions'
 import { api } from '@/lib/api'
 import dayjs from '@/lib/dayjs'
 
+import { renderAuditContent } from '../../lib/format'
+import type { LogOtherData } from '../../types'
 import type { AuditLog } from '../api'
 import { AuditLogDetailsDialog } from '../components/audit-log-details-dialog'
 import { buildAuditDetails } from '../lib/audit-details'
@@ -511,6 +514,130 @@ it.each([
     expect(within(dialog).getByText('user')).toBeVisible()
   }
 )
+
+it.each([
+  ['increase', 500000, 1000000, false, 'Increase quota', '$2'],
+  ['decrease', 500000, 0, true, 'Decrease quota', '$0'],
+] as const)(
+  'shows token quota %s with recorded balances and replay status',
+  async (operation, from, to, replayed, mode, after) => {
+    const { dialog } = await openDetails({
+      ...entry,
+      action: 'token.quota_adjust',
+      other: {
+        op: {
+          action: 'token.quota_adjust',
+          params: { id: 42, operation, amount: 500000, from, to, replayed },
+        },
+      },
+    })
+    const details = within(dialog)
+    expect(details.getByText('Adjust API token quota (ID: 42)')).toBeVisible()
+    expect(details.getByText('Token ID')).toBeVisible()
+    expect(details.getByText(mode)).toBeVisible()
+    expect(details.getByText('Quota before adjustment')).toBeVisible()
+    expect(details.getByText('Quota after adjustment')).toBeVisible()
+    expect(details.getAllByText('$1')).toHaveLength(2)
+    expect(details.getByText(after)).toBeVisible()
+    expect(details.getByText(/Requested quota: \$1 · \$1 →/)).toBeVisible()
+    if (replayed) {
+      expect(details.getByText('Adjustment already applied')).toBeVisible()
+    } else {
+      expect(details.queryByText('Adjustment already applied')).toBeNull()
+    }
+  }
+)
+
+it.each([
+  ['invalid_parameters', 'Invalid adjustment parameters'],
+  ['invalid_idempotency_key', 'A valid Idempotency-Key header is required'],
+  [
+    'idempotency_conflict',
+    'This idempotency key was already used for a different adjustment',
+  ],
+  ['insufficient_quota', 'Insufficient balance'],
+  ['token_not_found', 'API key does not exist'],
+  ['unlimited_quota', 'The API key has unlimited quota and cannot be adjusted'],
+  ['quota_limit_exceeded', 'Token quota limit exceeded'],
+  ['database_error', 'Quota update failed'],
+  [
+    'commit_unknown',
+    'Quota adjustment could not be confirmed. Retry with the same Idempotency-Key',
+  ],
+  ['quota_unavailable', 'Token quota is temporarily unavailable'],
+])(
+  'shows failed token quota adjustment reason %s without committed balances',
+  async (failure_reason, reason) => {
+    const { dialog } = await openDetails({
+      ...entry,
+      success: false,
+      action: 'token.quota_adjust',
+      other: {
+        op: {
+          action: 'token.quota_adjust',
+          params: {
+            id: 42,
+            operation: 'decrease',
+            amount: 500000,
+            from: 500000,
+            to: 0,
+            failure_reason,
+          },
+        },
+      },
+    })
+    const details = within(dialog)
+    expect(details.getByText('Failed')).toBeVisible()
+    expect(details.getByText('Adjust API token quota (ID: 42)')).toBeVisible()
+    expect(details.getByText(reason)).toBeVisible()
+    expect(details.queryByText('Quota before adjustment')).toBeNull()
+    expect(details.queryByText('Quota after adjustment')).toBeNull()
+    expect(dialog).not.toHaveTextContent('→')
+  }
+)
+
+it('does not invent a token quota adjustment mode or amount when validation failed', async () => {
+  const { dialog } = await openDetails({
+    ...entry,
+    success: false,
+    action: 'token.quota_adjust',
+    other: {
+      op: {
+        action: 'token.quota_adjust',
+        params: { operation: 'invalid', failure_reason: 'invalid_parameters' },
+      },
+    },
+  })
+  expect(dialog).toHaveTextContent('Target not recorded')
+  expect(dialog).toHaveTextContent('Requested quota: Not recorded')
+  expect(dialog).not.toHaveTextContent('Increase quota')
+  expect(dialog).not.toHaveTextContent('$0')
+})
+
+it('renders a replayed token adjustment in the selected language', async () => {
+  const i18n = createInstance()
+  await i18n.init({ lng: 'en', resources: { en, zh } })
+  const other: LogOtherData = {
+    op: {
+      action: 'token.quota_adjust',
+      params: {
+        id: 42,
+        operation: 'decrease',
+        amount: 500000,
+        from: 500000,
+        to: 0,
+        replayed: true,
+      },
+    },
+  }
+  expect(renderAuditContent(other, i18n.t)).toBe(
+    'Adjust API token quota (ID: 42) · Decrease quota · Requested quota: $1 · $1 → $0 · Adjustment already applied'
+  )
+  await i18n.changeLanguage('zh')
+  expect(renderAuditContent(other, i18n.t)).toBe(
+    '调整 API 令牌额度（ID: 42） · 减少额度 · 请求数额：$1 · $1 → $0 · 调整已生效'
+  )
+})
 
 it('shows the quota target and committed balances before operator information', async () => {
   const user = userEvent.setup()

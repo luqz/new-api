@@ -107,7 +107,7 @@ func openTokenControllerTestDB(t *testing.T) *gorm.DB {
 func migrateTokenControllerTestDB(t *testing.T, db *gorm.DB) {
 	t.Helper()
 
-	if err := db.AutoMigrate(&model.Token{}); err != nil {
+	if err := db.AutoMigrate(&model.Token{}, &model.TokenQuotaAdjustmentRecord{}); err != nil {
 		t.Fatalf("failed to migrate token table: %v", err)
 	}
 }
@@ -736,7 +736,7 @@ func TestAPITokenAuditDatabaseMatrix(t *testing.T) {
 				db, _ := newAuditTestDatabase(t, database.name, dsn)
 				model.DB = db
 				common.SetDatabaseTypes(database.typ, database.typ)
-				require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.Token{}))
+				require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.Token{}, &model.UserAccessToken{}, &model.TokenQuotaAdjustmentRecord{}))
 				// Initialize production column quoting as well as the existing audit table.
 				require.NoError(t, model.InitLogDB())
 				if separateLog {
@@ -764,9 +764,9 @@ func TestAPITokenAuditDatabaseMatrix(t *testing.T) {
 
 func verifyAPITokenAudit(t *testing.T) {
 	t.Helper()
-	pat := "api-token-audit-pat-secret"
-	user := &model.User{Username: "token-owner", Password: "placeholder", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AccessToken: &pat, AffCode: "token-owner"}
+	user := &model.User{Username: "token-owner", Password: "placeholder", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "token-owner"}
 	require.NoError(t, model.DB.Create(user).Error)
+	pat, _ := createScopedAccessToken(t, user.Id, 0, "api_key:reveal", "api_key:write")
 	other := &model.User{Username: "other-owner", Password: "placeholder", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "other-owner"}
 	require.NoError(t, model.DB.Create(other).Error)
 	session := &model.UserSession{SID: "token-audit-session", UserID: user.Id, Version: 1, UserAuthVersion: 1, Status: model.UserSessionStatusActive, RefreshHash: "placeholder", LoginMethod: "password", LastActiveAt: time.Now().Unix(), ExpiresAt: time.Now().Add(time.Hour).Unix()}
@@ -781,6 +781,7 @@ func verifyAPITokenAudit(t *testing.T) {
 	tokenRoutes.DELETE("/:id", DeleteToken)
 	tokenRoutes.POST("/batch", DeleteTokenBatch)
 	tokenRoutes.POST("/batch/keys", GetTokenKeysBatch)
+	tokenRoutes.POST("/:id/quota/adjust", AdjustTokenQuota)
 	tokenRoutes.POST("/:id/key", func(c *gin.Context) {
 		if c.GetHeader("X-Test-Limit") != "" {
 			c.AbortWithStatusJSON(429, gin.H{"success": false})
@@ -792,6 +793,70 @@ func verifyAPITokenAudit(t *testing.T) {
 	tokenRoutes.GET("/:id", GetToken)
 	tokenRoutes.GET("/search", SearchTokens)
 	router.GET("/api/audit/self", middleware.UserAuth(), GetAuditLogs)
+	t.Run("status change preserves concurrent adjustment", func(t *testing.T) {
+		token := model.Token{UserId: user.Id, Key: "status-quota-token", RemainQuota: 100}
+		require.NoError(t, model.DB.Create(&token).Error)
+		// Commit an adjustment after UpdateToken reads its snapshot, before it saves.
+		const hook = "token-audit:adjust-after-read"
+		adjusted := false
+		require.NoError(t, model.DB.Callback().Query().After("gorm:query").Register(hook, func(tx *gorm.DB) {
+			if current, ok := tx.Statement.Dest.(*model.Token); ok && current.Id == token.Id && !adjusted {
+				adjusted = true
+				_, err := model.AdjustTokenQuota(user.Id, token.Id, 50, 1000, "status-race")
+				require.NoError(t, err)
+			}
+		}))
+		t.Cleanup(func() { require.NoError(t, model.DB.Callback().Query().Remove(hook)) })
+		request := httptest.NewRequest("PUT", "/api/token/?status_only=true", strings.NewReader(fmt.Sprintf(`{"id":%d,"status":2}`, token.Id)))
+		request.Header.Set("Authorization", "Bearer "+pat)
+		request.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		require.True(t, decodeAPIResponse(t, response).Success)
+		require.True(t, adjusted)
+		var saved model.Token
+		require.NoError(t, model.DB.First(&saved, token.Id).Error)
+		assert.Equal(t, common.TokenStatusDisabled, saved.Status)
+		assert.Equal(t, 150, saved.RemainQuota)
+	})
+	t.Run("scoped adjustment and replay", func(t *testing.T) {
+		token := model.Token{UserId: user.Id, Name: "billing", Key: "quota-audit-token", RemainQuota: 100, UsedQuota: 20}
+		require.NoError(t, model.DB.Create(&token).Error)
+		readOnly, _ := createScopedAccessToken(t, user.Id, 0, "api_key:read")
+		expired, _ := createScopedAccessToken(t, user.Id, time.Now().Unix()-1, "api_key:write")
+		for _, tc := range []struct {
+			credential string
+			status     int
+			replayed   bool
+		}{{readOnly, 403, false}, {expired, 401, false}, {pat, 200, false}, {pat, 200, true}} {
+			request := httptest.NewRequest("POST", fmt.Sprintf("/api/token/%d/quota/adjust", token.Id), strings.NewReader(`{"operation":"decrease","amount":100}`))
+			request.Header.Set("Authorization", "Bearer "+tc.credential)
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Idempotency-Key", "private-adjustment-key")
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, request)
+			require.Equal(t, tc.status, response.Code, response.Body.String())
+			var saved model.Token
+			require.NoError(t, model.DB.First(&saved, token.Id).Error)
+			if tc.status != 200 {
+				assert.Equal(t, 100, saved.RemainQuota)
+				continue
+			}
+			assert.Zero(t, saved.RemainQuota)
+			assert.Equal(t, 20, saved.UsedQuota)
+			assert.Equal(t, common.TokenStatusEnabled, saved.Status)
+			result := decodeAPIResponse(t, response)
+			require.True(t, result.Success, result.Message)
+			assert.JSONEq(t, fmt.Sprintf(`{"id":%d,"before":100,"delta":-100,"remain_quota":0}`, token.Id), string(result.Data))
+			var log model.AuditLog
+			require.NoError(t, model.LOG_DB.Where("request_id = ? AND action = ?", response.Header().Get(common.RequestIdKey), "token.quota_adjust").First(&log).Error)
+			require.True(t, log.Success)
+			require.NotNil(t, log.Other.Op)
+			params, err := common.Marshal(log.Other.Op.Params)
+			require.NoError(t, err)
+			assert.JSONEq(t, fmt.Sprintf(`{"id":%d,"name":"billing","operation":"decrease","amount":100,"from":100,"to":0,"replayed":%t}`, token.Id, tc.replayed), string(params))
+		}
+	})
 
 	for index, tc := range []struct {
 		name, method, path, body, action string
@@ -820,6 +885,7 @@ func verifyAPITokenAudit(t *testing.T) {
 		{name: "missing delete", method: "DELETE", path: "/999999", action: "token.delete", params: `{"id":999999}`},
 		{name: "key view", method: "POST", path: "/$id/key", action: "token.key_view", success: true, params: `{"id":$id,"name":"owned"}`},
 		{name: "PAT key view", method: "POST", path: "/$id/key", action: "token.key_view", success: true, params: `{"id":$id,"name":"owned"}`, usePAT: true},
+		{name: "quota adjust unlimited", method: "POST", path: "/$id/quota/adjust", body: `{"operation":"increase","amount":10}`, action: "token.quota_adjust", params: `{"id":$id,"operation":"increase","amount":10,"failure_reason":"unlimited_quota"}`},
 		{name: "foreign key view", method: "POST", path: "/$other/key", action: "token.key_view", params: `{"id":$other}`},
 		{name: "rate limited key view", method: "POST", path: "/$id/key", action: "token.key_view", params: `{"id":$id}`, rateLimit: true},
 		{name: "batch delete partial and duplicate", method: "POST", path: "/batch", body: `{"ids":[$id,$id,$other,999999]}`, action: "token.delete_batch", success: true, params: `{"requested_ids":[$id,$id,$other,999999],"total":4,"count":1}`},
@@ -863,6 +929,9 @@ func verifyAPITokenAudit(t *testing.T) {
 			request.Header.Set("Authorization", "Bearer "+credential)
 			request.Header.Set("Content-Type", "application/json")
 			request.Header.Set("User-Agent", "api-token-audit-client")
+			if tc.action == "token.quota_adjust" {
+				request.Header.Set("Idempotency-Key", "unlimited-adjustment")
+			}
 			request.RemoteAddr = "192.0.2.12:4321"
 			if tc.rateLimit {
 				request.Header.Set("X-Test-Limit", "1")
@@ -1014,4 +1083,91 @@ func verifyAPITokenAudit(t *testing.T) {
 		require.NoError(t, model.DB.Model(&model.Token{}).Where("name = ?", "audit-down").Count(&count).Error)
 		assert.EqualValues(t, 1, count)
 	})
+}
+
+func TestAdjustTokenQuotaEndpoint(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	oldBatch := common.BatchUpdateEnabled
+	common.BatchUpdateEnabled = false
+	t.Cleanup(func() { common.BatchUpdateEnabled = oldBatch })
+
+	token := seedToken(t, db, 1, "quota-token", "quota-token-key")
+	require.NoError(t, db.Model(token).Updates(map[string]any{
+		"unlimited_quota": false,
+		"remain_quota":    100,
+		"used_quota":      20,
+	}).Error)
+
+	call := func(userID int, body any, keys ...string) tokenAPIResponse {
+		t.Helper()
+		ctx, recorder := newAuthenticatedContext(t, http.MethodPost, "/api/token/"+strconv.Itoa(token.Id)+"/quota/adjust", body, userID)
+		ctx.Params = gin.Params{{Key: "id", Value: strconv.Itoa(token.Id)}}
+		for _, key := range keys {
+			ctx.Request.Header.Add("Idempotency-Key", key)
+		}
+		AdjustTokenQuota(ctx)
+		return decodeAPIResponse(t, recorder)
+	}
+
+	body := map[string]any{"operation": "increase", "amount": 50}
+	for _, keys := range [][]string{nil, {""}, {" "}, {"a", "b"}, {strings.Repeat("a", 65)}} {
+		response := call(1, body, keys...)
+		assert.False(t, response.Success)
+		assert.Equal(t, "A valid Idempotency-Key header is required", response.Message)
+	}
+	response := call(1, body, "increase")
+	require.True(t, response.Success, response.Message)
+	var data struct {
+		ID          int `json:"id"`
+		RemainQuota int `json:"remain_quota"`
+		Before      int `json:"before"`
+		Delta       int `json:"delta"`
+	}
+	require.NoError(t, common.Unmarshal(response.Data, &data))
+	assert.Equal(t, token.Id, data.ID)
+	assert.Equal(t, 150, data.RemainQuota)
+	assert.Equal(t, 100, data.Before)
+	assert.Equal(t, 50, data.Delta)
+
+	first := response.Data
+	conflict := call(1, map[string]any{"operation": "decrease", "amount": 50}, "increase")
+	assert.False(t, conflict.Success)
+	assert.Equal(t, "This idempotency key was already used for a different adjustment", conflict.Message)
+
+	var saved model.Token
+	require.NoError(t, db.First(&saved, token.Id).Error)
+	assert.Equal(t, 150, saved.RemainQuota)
+	assert.Equal(t, 20, saved.UsedQuota)
+
+	response = call(1, map[string]any{"operation": "decrease", "amount": 30}, "decrease")
+	require.True(t, response.Success, response.Message)
+	replayed := call(1, body, "increase")
+	require.True(t, replayed.Success)
+	assert.JSONEq(t, string(first), string(replayed.Data))
+	require.NoError(t, db.First(&saved, token.Id).Error)
+	assert.Equal(t, 120, saved.RemainQuota)
+	assert.Equal(t, 20, saved.UsedQuota)
+
+	response = call(1, map[string]any{"operation": "decrease", "amount": 121}, "insufficient")
+	assert.False(t, response.Success)
+	assert.Equal(t, "Insufficient balance", response.Message)
+	require.NoError(t, db.First(&saved, token.Id).Error)
+	assert.Equal(t, 120, saved.RemainQuota)
+
+	response = call(2, map[string]any{"operation": "increase", "amount": 10}, "increase")
+	assert.False(t, response.Success)
+	assert.Equal(t, "API key does not exist", response.Message)
+
+	response = call(1, map[string]any{"operation": "set", "amount": 10}, "bad-op")
+	assert.False(t, response.Success)
+	assert.Equal(t, "Invalid parameters", response.Message)
+
+	response = call(1, map[string]any{"operation": "increase", "amount": 0}, "zero")
+	assert.False(t, response.Success)
+	assert.Equal(t, "Invalid parameters", response.Message)
+
+	require.NoError(t, db.Model(token).Update("unlimited_quota", true).Error)
+	response = call(1, map[string]any{"operation": "increase", "amount": 10}, "unlimited")
+	assert.False(t, response.Success)
+	assert.Equal(t, "The API key has unlimited quota and cannot be adjusted", response.Message)
 }

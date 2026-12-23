@@ -3963,6 +3963,30 @@
         ]
       }
     },
+    "/api/token/{id}/quota/adjust": {
+      "post": {
+        "summary": "调整 API 令牌额度",
+        "description": "使用面板 JWT 或具有 api_key:write 权限的个人访问令牌。仅调整本人有限额度 API Key 的剩余额度，不改变状态或已用额度。amount 为正整数内部额度，increase 增加，decrease 减少。每笔调整使用新的 Idempotency-Key（1 至 64 个可见 ASCII 字符）。超时或提交结果不明确时，用相同的键、路径和请求体重试。相同用户重放已成功的请求时返回首次结果；同键更换目标、方向或金额会被拒绝。",
+        "tags": ["令牌管理"],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 1}},
+          {"name": "Idempotency-Key", "in": "header", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[!-~]+$"}}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"type": "object", "required": ["operation", "amount"], "properties": {"operation": {"type": "string", "enum": ["increase", "decrease"]}, "amount": {"type": "integer", "minimum": 1}}}}}
+        },
+        "responses": {
+          "200": {
+            "description": "检查 success 判断是否成功。成功时 data 包含令牌 ID、调整前后剩余额度及带符号的变化量；失败时返回 message。启用 Redis 时按实时余额检查并调整，批量消费照常独立落库，数据库查询值可能暂时不同。Redis 不可用时拒绝新调整。与正常计费一样，缓存重建或跨系统故障时不保证实时余额与数据库同步。重试请使用原 Idempotency-Key。",
+            "content": {"application/json": {"example": {"success": true, "data": {"id": 42, "before": 100, "remain_quota": 70, "delta": -30}}}}
+          },
+          "401": {"description": "未登录或凭据过期"},
+          "403": {"description": "权限不足"}
+        },
+        "security": [{"AccessToken1": []}]
+      }
+    },
     "/api/token/batch": {
       "post": {
         "summary": "批量删除令牌",

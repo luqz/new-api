@@ -409,7 +409,7 @@ export function buildAuditDetails(
     entry.success,
     t
   )
-  const operation = tokenOperation ?? quotaOperation
+  const operation = quotaOperation ?? tokenOperation
   const summaryParams: NonNullable<NonNullable<LogOtherData['op']>['params']> =
     {}
   for (const [key, value] of Object.entries(params)) {
@@ -441,7 +441,8 @@ export function buildAuditDetails(
   if (entry.category === 'security') fallback = t('Account security')
   if (entry.category === 'access_token') fallback = t('Access Token')
   const summary =
-    renderAuditContent(
+    operation?.summary ??
+    (renderAuditContent(
       {
         op: { action, params: summaryParams },
         audit_info: {
@@ -453,7 +454,8 @@ export function buildAuditDetails(
         },
       },
       t
-    ) || (entry.content && entry.content !== action ? entry.content : fallback)
+    ) ||
+      (entry.content && entry.content !== action ? entry.content : fallback))
   const admin = isAuditDetailObject(metadata.admin_info)
     ? metadata.admin_info
     : {}
@@ -617,7 +619,7 @@ export function buildAuditDetails(
     if (Object.keys(auditExtra).length) extra.audit_info = auditExtra
   }
   return {
-    summary: operation?.summary ?? summary,
+    summary,
     tokenOperation,
     quotaOperation,
     operation,

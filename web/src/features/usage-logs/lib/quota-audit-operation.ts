@@ -21,6 +21,10 @@ import { formatLogQuota } from '@/lib/format'
 type Translate = (key: string, opts?: Record<string, unknown>) => string
 
 const QUOTA_OPERATIONS: Record<string, { label: string; named: string }> = {
+  'token.quota_adjust': {
+    label: 'Adjust API token quota',
+    named: 'Adjust quota for API token “{{name}}”',
+  },
   'user.quota_add': {
     label: 'Increase user quota',
     named: 'Increase quota for user “{{name}}”',
@@ -54,18 +58,15 @@ export function buildQuotaAuditOperation(
     ? { label: 'Adjust user quota', named: 'Adjust quota for user “{{name}}”' }
     : QUOTA_OPERATIONS[action]
   if (!operation) return null
-  const name =
-    typeof params.target_username === 'string'
-      ? params.target_username.trim()
-      : ''
+  const isTokenAdjustment = action === 'token.quota_adjust'
+  const rawName = isTokenAdjustment ? params.name : params.target_username
+  const name = typeof rawName === 'string' ? rawName.trim() : ''
+  const rawId = isTokenAdjustment ? params.id : params.target_user_id
   let id = ''
-  if (
-    typeof params.target_user_id === 'number' &&
-    Number.isFinite(params.target_user_id)
-  ) {
-    id = String(params.target_user_id)
-  } else if (typeof params.target_user_id === 'string') {
-    id = params.target_user_id.trim()
+  if (typeof rawId === 'number' && Number.isFinite(rawId)) {
+    id = String(rawId)
+  } else if (typeof rawId === 'string') {
+    id = rawId.trim()
   }
   let headline = name ? t(operation.named, { name }) : t(operation.label)
   if (!name && !id) headline = `${headline} · ${t('Target not recorded')}`
@@ -74,19 +75,34 @@ export function buildQuotaAuditOperation(
     ? t('{{operation}} (ID: {{id}})', { operation: headline, id })
     : headline
   let requested = params.requested_quota ?? params.quota
+  if (action === 'token.quota_adjust') requested = params.amount
   if (requested === undefined && success && action === 'user.quota_override') {
     requested = params.to
   }
   const amount = quotaText(requested, t)
   let description = t('Requested quota: {{quota}}', { quota: amount })
+  let mode = t(operation.label)
+  if (unknownMode) {
+    mode = String(params.mode || t('Not recorded'))
+  } else if (isTokenAdjustment) {
+    if (params.operation === 'increase') mode = t('Increase quota')
+    else if (params.operation === 'decrease') mode = t('Decrease quota')
+    else mode = t('Not recorded')
+    description = `${mode} · ${description}`
+  }
   const fields: { label: string; value: string; copyable?: boolean }[] = [
-    { label: t('Target username'), value: name || t('Not recorded') },
-    { label: t('User ID'), value: id || t('Not recorded'), copyable: !!id },
+    {
+      label: t(isTokenAdjustment ? 'Token Name' : 'Target username'),
+      value: name || t('Not recorded'),
+    },
+    {
+      label: t(isTokenAdjustment ? 'Token ID' : 'User ID'),
+      value: id || t('Not recorded'),
+      copyable: !!id,
+    },
     {
       label: t('Adjustment mode'),
-      value: unknownMode
-        ? String(params.mode || t('Not recorded'))
-        : t(operation.label),
+      value: mode,
     },
     { label: t('Requested quota'), value: amount },
   ]
@@ -106,12 +122,32 @@ export function buildQuotaAuditOperation(
       { label: t('Quota before adjustment'), value: before },
       { label: t('Quota after adjustment'), value: after }
     )
+    if (isTokenAdjustment && params.replayed === true) {
+      const replay = t('Adjustment already applied')
+      description = `${description} · ${replay}`
+      fields.push({ label: t('Note'), value: replay })
+    }
   } else {
     const reasons: Record<string, string> = {
       invalid_parameters: t('Invalid adjustment parameters'),
       permission_denied: t('Insufficient permission to adjust this user'),
       target_not_found: t('Target user not found'),
-      quota_limit_exceeded: t('Wallet quota limit exceeded'),
+      quota_limit_exceeded: isTokenAdjustment
+        ? t('Token quota limit exceeded')
+        : t('Wallet quota limit exceeded'),
+      unlimited_quota: t(
+        'The API key has unlimited quota and cannot be adjusted'
+      ),
+      insufficient_quota: t('Insufficient balance'),
+      token_not_found: t('API key does not exist'),
+      invalid_idempotency_key: t('A valid Idempotency-Key header is required'),
+      idempotency_conflict: t(
+        'This idempotency key was already used for a different adjustment'
+      ),
+      commit_unknown: t(
+        'Quota adjustment could not be confirmed. Retry with the same Idempotency-Key'
+      ),
+      quota_unavailable: t('Token quota is temporarily unavailable'),
       database_error: t('Quota update failed'),
     }
     const reason =
